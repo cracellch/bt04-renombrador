@@ -1,22 +1,44 @@
 #!/usr/bin/env python3
-"""Renombrar Bluetooth: interfaz para cambiar el nombre de modulos BT04-A / HC-06.
-Usa un Arduino Nano con el sketch bt_bridge_any como puente USB <-> modulo.
-El boton "Cargar puente" sube ese sketch al Nano si todavia no lo tiene."""
-import json, os, queue, re, shutil, subprocess, threading, time
-import gi
-gi.require_version('Gtk', '3.0')
-gi.require_version('Gdk', '3.0')
-from gi.repository import Gdk, GLib, Gtk
+"""Renombrar Bluetooth: cambia el nombre de modulos BT04-A / HC-06 usando un Arduino Nano
+como puente USB <-> modulo (sketch bt_bridge_any). Funciona en Linux y en Windows.
+
+El boton "Cargar puente al Nano" sube el sketch ya compilado (bt_bridge_any.hex) con
+cargador_nano.py, sin necesitar el IDE de Arduino ni arduino-cli."""
+import json
+import os
+import queue
+import re
+import shutil
+import subprocess
+import sys
+import threading
+import time
+import tkinter as tk
+from tkinter import font as tkfont, messagebox, ttk
+
 import serial
 from serial.tools import list_ports
 
+import cargador_nano
+
+VERSION = '2.0.0'
+WINDOWS = sys.platform.startswith('win')
 AQUI = os.path.dirname(os.path.abspath(__file__))
-CONFIG = os.path.expanduser('~/.config/renombrar-bluetooth/config.json')
-SKETCH = os.path.join(AQUI, 'bt_bridge_any')
-# Donde buscar arduino-cli: variable ARDUINO_CLI, junto a este archivo o en el PATH
+RECURSOS = getattr(sys, '_MEIPASS', AQUI)  # dentro del .exe de PyInstaller los archivos van aqui
+SKETCH = os.path.join(RECURSOS, 'bt_bridge_any')
+HEX = os.path.join(SKETCH, 'bt_bridge_any.hex')
+ICONO_PNG = os.path.join(RECURSOS, 'img', 'icono.png')
+ICONO_ICO = os.path.join(RECURSOS, 'img', 'icono.ico')
+if WINDOWS:
+    CONFIG = os.path.join(os.environ.get('APPDATA') or os.path.expanduser('~'),
+                          'Renombrar Bluetooth', 'config.json')
+else:
+    CONFIG = os.path.join(os.environ.get('XDG_CONFIG_HOME') or os.path.expanduser('~/.config'),
+                          'renombrar-bluetooth', 'config.json')
+# Plan B si el cargador propio falla: arduino-cli (variable ARDUINO_CLI, junto a este archivo o en el PATH)
 ARDUINO_CLI = [
     os.environ.get('ARDUINO_CLI', ''),
-    os.path.join(AQUI, 'arduino-cli'),
+    os.path.join(AQUI, 'arduino-cli.exe' if WINDOWS else 'arduino-cli'),
     shutil.which('arduino-cli') or '',
 ]
 # Mismo orden que rates[] del sketch: el indice es lo que se manda con 0x01
@@ -27,8 +49,11 @@ TIPOS = {
     'hc06': 'HC-06 clásico (sin fin de línea)',
 }
 MAX_NOMBRE = 20
-CONFIG_INICIAL = {'puerto': '/dev/ttyUSB0', 'txd': 'D7', 'rxd': 'D8', 'velocidad': 9600,
-                  'tipo': 'bt04', 'numerar': True, 'prefijo': 'Bot ', 'numero': 2, 'auto': False}
+CONFIG_INICIAL = {'puerto': '' if WINDOWS else '/dev/ttyUSB0', 'txd': 'D7', 'rxd': 'D8',
+                  'velocidad': 9600, 'tipo': 'bt04', 'numerar': True, 'prefijo': 'Bot ',
+                  'numero': 1, 'auto': False}
+COLORES = {'nada': '#5f6368', 'ok': '#1e8e3e', 'trabajando': '#e37400', 'error': '#c5221f'}
+AZUL, AZUL_OSCURO, GRIS = '#1a73e8', '#1557b0', '#a8adb3'
 
 
 def pin_num(nombre):
@@ -45,8 +70,32 @@ def validar(nombre):
     return None
 
 
+def puertos():
+    """[(dispositivo, descripcion)] de los puertos serie USB. Deja fuera los puertos COM
+    virtuales del Bluetooth de Windows, que no tienen VID y tardan en abrir."""
+    res = []
+    for p in list_ports.comports():
+        if p.vid is not None or 'USB' in p.device or 'ACM' in p.device:
+            desc = p.description if p.description not in (None, '', 'n/a', p.device) else ''
+            res.append((p.device, desc))
+    return sorted(res, key=lambda d: [int(t) if t.isdigit() else t for t in re.split(r'(\d+)', d[0])])
+
+
+def explicar_error(e):
+    """Convierte los errores de pyserial en algo que se entienda."""
+    t = str(e)
+    if WINDOWS and ('PermissionError' in t or 'Access is denied' in t or 'Acceso denegado' in t):
+        return 'El puerto está ocupado. Cierra el IDE de Arduino u otro programa que lo esté usando.'
+    if not WINDOWS and ('Errno 13' in t or 'Permission denied' in t):
+        return ('Linux no te deja abrir el puerto. Ejecuta en una terminal:\n'
+                'sudo usermod -aG dialout $USER\ny vuelve a iniciar sesión.')
+    if 'FileNotFoundError' in t or 'Errno 2' in t or 'No such file' in t:
+        return 'No encuentro el Nano en ese puerto. Revisa el cable USB y el puerto elegido.'
+    return t
+
+
 class Puente:
-    """El Nano con bt_bridge_any. 0x01 <i> = velocidad, 0x02 <rx> <tx> = pines."""
+    """El Nano con bt_bridge_any. 0x01 <i> = velocidad, 0x02 <rx> <tx> = pines, 0x03 = niveles."""
 
     def __init__(self, puerto):
         self.s = serial.Serial(puerto, 115200, timeout=0.2)
@@ -85,12 +134,12 @@ class Puente:
 
 
 class Trabajador(threading.Thread):
-    """Unico hilo que toca el puerto serie. La interfaz le manda trabajos por una cola
-    y el hilo le avisa de vuelta con aviso(tipo, ...) en el hilo de GTK."""
+    """Unico hilo que toca el puerto serie. La interfaz le manda trabajos por una cola y
+    el hilo le contesta con aviso(tipo, ...), que la ventana atiende en su propio hilo."""
 
     def __init__(self, aviso):
         super().__init__(daemon=True)
-        self.aviso = lambda *a: GLib.idle_add(lambda: aviso(*a) and False)
+        self.aviso = aviso
         self.q = queue.Queue()
         self.p = None
         self.cfg = None
@@ -112,7 +161,7 @@ class Trabajador(threading.Thread):
                 fn(*args)
             except (serial.SerialException, OSError) as e:
                 self._soltar()
-                self.aviso('desconectado', f'Se perdió el Nano ({e}).')
+                self.aviso('desconectado', explicar_error(e))
             except Exception as e:
                 self.aviso('log', f'Error: {e}')
 
@@ -120,6 +169,9 @@ class Trabajador(threading.Thread):
     def conectar(self, cfg):
         self._soltar()
         self.cfg = dict(cfg)
+        if not cfg['puerto']:
+            self.aviso('desconectado', 'No hay ningún Nano conectado por USB.')
+            return
         self.p = Puente(cfg['puerto'])
         if not self.p.listo:
             self._soltar()
@@ -191,25 +243,32 @@ class Trabajador(threading.Thread):
 
     def cargar_puente(self, puerto):
         self._soltar()
+        if not puerto:
+            self.aviso('carga_fin', False, 'No hay ningún Nano conectado por USB.')
+            return
+        try:
+            r = cargador_nano.subir(puerto, HEX, avisar=lambda m: self.aviso('log', m),
+                                    avance=lambda f: self.aviso('carga_avance', f))
+            self.aviso('carga_fin', True, f'Puente cargado ({r}).')
+            return
+        except (cargador_nano.ErrorCarga, serial.SerialException, OSError) as e:
+            error = explicar_error(e)
+            self.aviso('log', f'Cargador interno: {error}')
         cli = next((c for c in ARDUINO_CLI if c and os.path.exists(c)), None)
         if not cli:
-            self.aviso('carga_fin', False, 'No encontré arduino-cli.')
+            self.aviso('carga_fin', False, error)
             return
-        error = ''
         for cpu in ('atmega328', 'atmega328old'):  # bootloader nuevo y viejo
-            if not os.path.exists(puerto):
-                self.aviso('carga_fin', False, f'No encuentro el Nano en {puerto}. Conéctalo por USB.')
-                return
-            self.aviso('log', f'Subiendo puente (cpu={cpu})...')
+            self.aviso('log', f'Probando con arduino-cli (cpu={cpu})...')
             try:
                 r = subprocess.run([cli, 'compile', '--upload', '-p', puerto,
                                     '-b', f'arduino:avr:nano:cpu={cpu}', SKETCH],
-                                   capture_output=True, text=True, timeout=120)
+                                   capture_output=True, text=True, timeout=180)
             except subprocess.TimeoutExpired:
                 error = 'La carga tardó demasiado.'
                 continue
             if r.returncode == 0:
-                self.aviso('carga_fin', True, f'Puente cargado (cpu={cpu}).')
+                self.aviso('carga_fin', True, f'Puente cargado con arduino-cli (cpu={cpu}).')
                 return
             error = (r.stderr or r.stdout).strip()[-400:]
         self.aviso('carga_fin', False, error)
@@ -246,211 +305,257 @@ class Trabajador(threading.Thread):
             self.aviso('se_fue')
 
 
-CSS = b"""
-.estado { font-size: 20px; font-weight: bold; padding: 16px; border-radius: 10px; color: #fff; }
-.estado-nada { background: #5f6368; }
-.estado-ok { background: #1e8e3e; }
-.estado-trabajando { background: #e37400; }
-.estado-error { background: #c5221f; }
-.nombre { font-size: 22px; }
-.titulo { font-weight: bold; font-size: 15px; }
-.renombrar { font-size: 17px; font-weight: bold; padding: 8px 22px; }
-"""
-
-
-class Ventana(Gtk.Window):
-    def __init__(self):
-        super().__init__(title='Renombrar Bluetooth')
-        self.set_default_size(560, 720)
-        self.set_border_width(16)
-        prov = Gtk.CssProvider(); prov.load_from_data(CSS)
-        Gtk.StyleContext.add_provider_for_screen(
-            Gdk.Screen.get_default(), prov, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+class Ventana:
+    def __init__(self, root):
+        self.root = root
+        root.title('Renombrar Bluetooth')
+        self._estilo()
 
         self.cfg = dict(CONFIG_INICIAL)
         try:
-            self.cfg.update(json.load(open(CONFIG)))
+            with open(CONFIG, encoding='utf-8') as f:
+                self.cfg.update(json.load(f))
         except (OSError, ValueError):
             pass
-        self.conectado = False
-        self.trabajando = False
-        self.detectando = False
-        self.callar_combos = False  # True mientras la app cambia los combos por su cuenta
+        self.conectado = self.trabajando = self.detectando = False
         self.nombre_actual = None
         self.asignados = set()  # nombres puestos en esta sesion: no se re-renombran en automatico
+        self.mapa_puertos = {}  # texto del combo -> dispositivo
 
-        self.t = Trabajador(self.evento)
+        self.eventos = queue.Queue()
+        self.t = Trabajador(lambda *a: self.eventos.put(a))
         self.t.start()
 
-        caja = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
-        self.add(caja)
-
-        # 1. Conexion
-        caja.pack_start(self._titulo('1. Pines del Nano donde conectaste el Bluetooth'), False, False, 0)
-        g = Gtk.Grid(column_spacing=10, row_spacing=8)
-        caja.pack_start(g, False, False, 0)
-        self.c_puerto = Gtk.ComboBoxText(hexpand=True)
-        b_refrescar = Gtk.Button.new_from_icon_name('view-refresh-symbolic', Gtk.IconSize.BUTTON)
-        b_refrescar.set_tooltip_text('Buscar puertos')
-        b_refrescar.connect('clicked', lambda *_: self._llenar_puertos())
-        self.c_txd = self._combo(PINES, self.cfg['txd'])
-        self.c_rxd = self._combo(PINES, self.cfg['rxd'])
-        self.c_vel = self._combo([str(r) for r in RATES], str(self.cfg['velocidad']))
-        self.c_tipo = Gtk.ComboBoxText()
-        for k, v in TIPOS.items():
-            self.c_tipo.append(k, v)
-        self.c_tipo.set_active_id(self.cfg['tipo'])
-        filas = [('Puerto USB', self.c_puerto, b_refrescar), ('TXD del Bluetooth → pin', self.c_txd, None),
-                 ('RXD del Bluetooth → pin', self.c_rxd, None), ('Velocidad', self.c_vel, None),
-                 ('Tipo de módulo', self.c_tipo, None)]
-        for i, (txt, w, extra) in enumerate(filas):
-            g.attach(Gtk.Label(label=txt, xalign=0), 0, i, 1, 1)
-            g.attach(w, 1, i, 1 if extra else 2, 1)
-            if extra:
-                g.attach(extra, 2, i, 1, 1)
-        for w in (self.c_txd, self.c_rxd, self.c_vel, self.c_tipo):
-            w.connect('changed', self._cambio_conexion)
-
-        fila = Gtk.Box(spacing=8)
-        self.b_conectar = Gtk.Button(label='Conectar')
-        self.b_conectar.connect('clicked', self._conectar)
-        self.b_cargar = Gtk.Button(label='Cargar puente al Nano')
-        self.b_cargar.set_tooltip_text('Sube el sketch bt_bridge_any (solo la primera vez por Nano)')
-        self.b_cargar.connect('clicked', self._cargar)
-        self.b_detectar = Gtk.Button(label='Detectar pines')
-        self.b_detectar.set_tooltip_text('Prueba los pines del Nano hasta encontrar dónde contesta el Bluetooth')
-        self.b_detectar.connect('clicked', self._detectar)
-        fila.pack_start(self.b_conectar, True, True, 0)
-        fila.pack_start(self.b_detectar, True, True, 0)
-        fila.pack_start(self.b_cargar, True, True, 0)
-        caja.pack_start(fila, False, False, 0)
-
-        # Estado del modulo
-        self.l_estado = Gtk.Label(label='Sin conectar', wrap=True, justify=Gtk.Justification.CENTER)
-        self.l_estado.get_style_context().add_class('estado')
-        caja.pack_start(self.l_estado, False, False, 4)
-
-        # 2. Nombre
-        caja.pack_start(self._titulo('2. Nombre nuevo'), False, False, 0)
-        self.e_nombre = Gtk.Entry(max_length=MAX_NOMBRE, placeholder_text='Ej. Bot 3')
-        self.e_nombre.get_style_context().add_class('nombre')
-        self.e_nombre.connect('activate', self._renombrar)
-        self.e_nombre.connect('changed', lambda *_: self._actualizar_botones())
-        caja.pack_start(self.e_nombre, False, False, 0)
-
-        fila = Gtk.Box(spacing=8)
-        self.ch_numerar = Gtk.CheckButton(label='Numerar:', active=self.cfg['numerar'])
-        self.e_prefijo = Gtk.Entry(text=self.cfg['prefijo'], width_chars=10, max_length=MAX_NOMBRE)
-        self.s_numero = Gtk.SpinButton.new_with_range(0, 9999, 1)
-        self.s_numero.set_value(self.cfg['numero'])
-        fila.pack_start(self.ch_numerar, False, False, 0)
-        fila.pack_start(Gtk.Label(label='prefijo'), False, False, 0)
-        fila.pack_start(self.e_prefijo, False, False, 0)
-        fila.pack_start(Gtk.Label(label='número'), False, False, 0)
-        fila.pack_start(self.s_numero, False, False, 0)
-        caja.pack_start(fila, False, False, 0)
-        for w, sig in ((self.ch_numerar, 'toggled'), (self.e_prefijo, 'changed'),
-                       (self.s_numero, 'value-changed')):
-            w.connect(sig, lambda *_: self._sugerir())
-
-        self.ch_auto = Gtk.CheckButton(label='Renombrar automáticamente cada módulo nuevo que conecte',
-                                       active=self.cfg['auto'])
-        self.ch_auto.connect('toggled', lambda *_: self._guardar())
-        caja.pack_start(self.ch_auto, False, False, 0)
-
-        self.b_renombrar = Gtk.Button(label='Renombrar')
-        self.b_renombrar.get_style_context().add_class('suggested-action')
-        self.b_renombrar.get_style_context().add_class('renombrar')
-        self.b_renombrar.connect('clicked', self._renombrar)
-        caja.pack_start(self.b_renombrar, False, False, 0)
-
-        # 3. Historial
-        caja.pack_start(self._titulo('Renombrados en esta sesión'), False, False, 0)
-        self.lista = Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE)
-        sc = Gtk.ScrolledWindow(min_content_height=120)
-        sc.add(self.lista)
-        caja.pack_start(sc, True, True, 0)
-
-        exp = Gtk.Expander(label='Detalles')
-        self.log = Gtk.TextView(editable=False, monospace=True, wrap_mode=Gtk.WrapMode.WORD_CHAR)
-        sc = Gtk.ScrolledWindow(min_content_height=90)
-        sc.add(self.log)
-        exp.add(sc)
-        caja.pack_start(exp, False, False, 0)
-
+        self._construir()
         self._llenar_puertos()
         self._sugerir()
         self._estado('nada', 'Sin conectar\nElige el puerto y pulsa Conectar')
-        self.connect('destroy', lambda *_: (self._guardar(), Gtk.main_quit()))
+        self._actualizar_botones()
+        root.protocol('WM_DELETE_WINDOW', self._cerrar)
+        root.after(50, self._atender)
 
-    # --- utilidades de interfaz ---
-    def _titulo(self, txt):
-        l = Gtk.Label(label=txt, xalign=0)
-        l.get_style_context().add_class('titulo')
-        return l
+    # --- construccion ---
+    def _estilo(self):
+        est = ttk.Style(self.root)
+        if not WINDOWS and 'clam' in est.theme_names():
+            est.theme_use('clam')
+        familias = set(tkfont.families(self.root))
+        fam = next((f for f in ('Segoe UI', 'Fira Sans', 'Ubuntu', 'Cantarell', 'Noto Sans', 'DejaVu Sans')
+                    if f in familias), None)
+        tam = 10 if WINDOWS else 11
+        for n in ('TkDefaultFont', 'TkTextFont', 'TkMenuFont', 'TkHeadingFont', 'TkTooltipFont'):
+            f = tkfont.nametofont(n)
+            f.configure(size=tam, **({'family': fam} if fam else {}))
+        fam = tkfont.nametofont('TkDefaultFont').cget('family')
+        self.f_titulo = tkfont.Font(family=fam, size=tam + 1, weight='bold')
+        self.f_estado = tkfont.Font(family=fam, size=tam + 4, weight='bold')
+        self.f_nombre = tkfont.Font(family=fam, size=tam + 5)
+        self.f_boton = tkfont.Font(family=fam, size=tam + 2, weight='bold')
+        if not WINDOWS:
+            fondo = '#f6f7f9'
+            self.root.configure(background=fondo)
+            est.configure('.', background=fondo)
+            est.configure('TEntry', fieldbackground='white', padding=4)
+            est.configure('TCombobox', fieldbackground='white', padding=3)
+            est.map('TCombobox', fieldbackground=[('readonly', 'white'), ('disabled', '#eceef1')])
+            est.configure('TSpinbox', fieldbackground='white', padding=3)
+            est.configure('TButton', padding=(10, 6))
+            est.configure('TCheckbutton', indicatorbackground='white', indicatorforeground='white')
+            est.map('TCheckbutton', indicatorbackground=[('disabled', '#eceef1'), ('selected', AZUL)],
+                    indicatorforeground=[('selected', 'white')])
+        est.configure('Gris.TLabel', foreground='#80868b')
 
-    def _combo(self, valores, actual):
-        c = Gtk.ComboBoxText()
-        for v in valores:
-            c.append(v, v)
-        c.set_active_id(actual)
+    def _titulo(self, padre, txt):
+        return ttk.Label(padre, text=txt, font=self.f_titulo)
+
+    def _construir(self):
+        m = ttk.Frame(self.root, padding=16)
+        m.pack(fill='both', expand=True)
+        m.columnconfigure(0, weight=1)
+        fila = 0
+
+        def poner(w, sticky='ew', **kw):
+            nonlocal fila
+            w.grid(row=fila, column=0, sticky=sticky, **kw)
+            fila += 1
+            return w
+
+        # 1. Conexion
+        poner(self._titulo(m, '1. Pines del Nano donde conectaste el Bluetooth'), pady=(0, 6))
+        g = poner(ttk.Frame(m))
+        g.columnconfigure(1, weight=1)
+        self.v_puerto = tk.StringVar(value=self.cfg['puerto'])
+        self.c_puerto = ttk.Combobox(g, textvariable=self.v_puerto, postcommand=self._llenar_puertos)
+        self.c_puerto.bind('<<ComboboxSelected>>', lambda e: self._guardar())
+        b_buscar = ttk.Button(g, text='Buscar', command=self._llenar_puertos)
+        self.c_txd = self._combo(g, PINES, self.cfg['txd'])
+        self.c_rxd = self._combo(g, PINES, self.cfg['rxd'])
+        self.c_vel = self._combo(g, [str(r) for r in RATES], str(self.cfg['velocidad']))
+        self.c_tipo = self._combo(g, list(TIPOS.values()), TIPOS.get(self.cfg['tipo'], TIPOS['bt04']))
+        filas = [('Puerto USB', self.c_puerto, b_buscar), ('TXD del Bluetooth → pin', self.c_txd, None),
+                 ('RXD del Bluetooth → pin', self.c_rxd, None), ('Velocidad', self.c_vel, None),
+                 ('Tipo de módulo', self.c_tipo, None)]
+        for i, (txt, w, extra) in enumerate(filas):
+            ttk.Label(g, text=txt).grid(row=i, column=0, sticky='w', padx=(0, 12), pady=3)
+            w.grid(row=i, column=1, columnspan=1 if extra else 2, sticky='ew', pady=3)
+            if extra:
+                extra.grid(row=i, column=2, padx=(6, 0), pady=3)
+        for w in (self.c_txd, self.c_rxd, self.c_vel, self.c_tipo):
+            w.bind('<<ComboboxSelected>>', self._cambio_conexion)
+
+        b = poner(ttk.Frame(m), pady=(10, 0))
+        for i in range(3):
+            b.columnconfigure(i, weight=1, uniform='botones')
+        self.b_conectar = ttk.Button(b, text='Conectar', command=self._conectar)
+        self.b_detectar = ttk.Button(b, text='Detectar pines', command=self._detectar)
+        self.b_cargar = ttk.Button(b, text='Cargar puente al Nano', command=self._cargar)
+        for i, w in enumerate((self.b_conectar, self.b_detectar, self.b_cargar)):
+            w.grid(row=0, column=i, sticky='ew', padx=(0 if i == 0 else 4, 0 if i == 2 else 4))
+
+        # Estado del modulo
+        self.l_estado = poner(tk.Label(m, font=self.f_estado, fg='white', padx=12, pady=16,
+                                       justify='center'), pady=12)
+        self.l_estado.bind('<Configure>', lambda e: self.l_estado.configure(wraplength=max(200, e.width - 30)))
+
+        # 2. Nombre
+        poner(self._titulo(m, '2. Nombre nuevo'), pady=(4, 6))
+        self.v_nombre = tk.StringVar()
+        corto = (self.root.register(lambda p: len(p) <= MAX_NOMBRE), '%P')
+        self.e_nombre = poner(ttk.Entry(m, textvariable=self.v_nombre, font=self.f_nombre,
+                                        validate='key', validatecommand=corto))
+        self.e_nombre.bind('<Return>', self._renombrar)
+        self.v_nombre.trace_add('write', lambda *_: self._actualizar_botones())
+
+        n = poner(ttk.Frame(m), pady=(8, 0))
+        self.v_numerar = tk.BooleanVar(value=self.cfg['numerar'])
+        ttk.Checkbutton(n, text='Numerar:', variable=self.v_numerar, command=self._sugerir).pack(side='left')
+        ttk.Label(n, text='prefijo').pack(side='left', padx=(8, 4))
+        self.v_prefijo = tk.StringVar(value=self.cfg['prefijo'])
+        self.e_prefijo = ttk.Entry(n, textvariable=self.v_prefijo, width=10)
+        self.e_prefijo.pack(side='left')
+        ttk.Label(n, text='número').pack(side='left', padx=(12, 4))
+        self.v_numero = tk.StringVar(value=str(self.cfg['numero']))
+        self.s_numero = ttk.Spinbox(n, from_=0, to=9999, textvariable=self.v_numero, width=6,
+                                    command=self._sugerir)
+        self.s_numero.pack(side='left')
+        self.v_prefijo.trace_add('write', lambda *_: self._sugerir())
+        self.v_numero.trace_add('write', lambda *_: self._sugerir())
+
+        self.v_auto = tk.BooleanVar(value=self.cfg['auto'])
+        poner(ttk.Checkbutton(m, text='Renombrar automáticamente cada módulo nuevo que conecte',
+                              variable=self.v_auto, command=self._guardar), pady=(8, 0))
+
+        self.b_renombrar = poner(tk.Button(
+            m, text='Renombrar', font=self.f_boton, command=self._renombrar, bg=AZUL, fg='white',
+            activebackground=AZUL_OSCURO, activeforeground='white', disabledforeground='#f1f3f4',
+            relief='flat', bd=0, highlightthickness=0, padx=20, pady=10, cursor='hand2'), pady=(12, 0))
+
+        # 3. Historial
+        poner(self._titulo(m, 'Renombrados en esta sesión'), pady=(16, 6))
+        h = poner(ttk.Frame(m), sticky='nsew')
+        m.rowconfigure(fila - 1, weight=1)
+        self.lista = tk.Listbox(h, height=6, activestyle='none', relief='solid', bd=1,
+                                highlightthickness=0, selectbackground='#e8f0fe', selectforeground='black')
+        sb = ttk.Scrollbar(h, orient='vertical', command=self.lista.yview)
+        self.lista.configure(yscrollcommand=sb.set)
+        self.lista.pack(side='left', fill='both', expand=True)
+        sb.pack(side='right', fill='y')
+
+        pie = poner(ttk.Frame(m), pady=(8, 0))
+        self.b_detalles = ttk.Button(pie, text='▸ Detalles', command=self._mostrar_detalles)
+        self.b_detalles.pack(side='left')
+        ttk.Label(pie, text=f'v{VERSION}', style='Gris.TLabel').pack(side='right')
+        self.f_log = poner(ttk.Frame(m), sticky='nsew', pady=(6, 0))
+        self.log = tk.Text(self.f_log, width=30, height=7, font='TkFixedFont', wrap='char', state='disabled',
+                           relief='solid', bd=1, highlightthickness=0)
+        sb = ttk.Scrollbar(self.f_log, orient='vertical', command=self.log.yview)
+        self.log.configure(yscrollcommand=sb.set)
+        self.log.pack(side='left', fill='both', expand=True)
+        sb.pack(side='right', fill='y')
+        self.f_log.grid_remove()
+
+    def _combo(self, padre, valores, actual):
+        c = ttk.Combobox(padre, values=valores, state='readonly')
+        c.set(actual if actual in valores else valores[0])
         return c
 
+    # --- utilidades de interfaz ---
+    def _puerto(self):
+        txt = self.v_puerto.get().strip()
+        return self.mapa_puertos.get(txt, txt.split(' (')[0].strip())
+
     def _llenar_puertos(self):
-        puertos = sorted(p.device for p in list_ports.comports()
-                         if 'USB' in p.device or 'ACM' in p.device)
-        actual = self.c_puerto.get_active_id() or self.cfg['puerto']
-        self.c_puerto.remove_all()
-        for p in puertos:
-            self.c_puerto.append(p, p)
-        if not self.c_puerto.set_active_id(actual) and puertos:
-            self.c_puerto.set_active(0)
+        lista = puertos()
+        actual = self._puerto()
+        self.mapa_puertos = {(f'{d} ({desc})' if desc else d): d for d, desc in lista}
+        self.c_puerto['values'] = list(self.mapa_puertos)
+        for txt, dev in self.mapa_puertos.items():
+            if dev == actual:
+                self.v_puerto.set(txt)
+                return
+        if self.mapa_puertos:  # el guardado no esta: usa el primero que haya
+            self.v_puerto.set(next(iter(self.mapa_puertos)))
 
     def _leer_cfg(self):
-        self.cfg.update(puerto=self.c_puerto.get_active_id() or self.cfg['puerto'],
-                        txd=self.c_txd.get_active_id(), rxd=self.c_rxd.get_active_id(),
-                        velocidad=int(self.c_vel.get_active_id()), tipo=self.c_tipo.get_active_id(),
-                        numerar=self.ch_numerar.get_active(), prefijo=self.e_prefijo.get_text(),
-                        numero=int(self.s_numero.get_value()), auto=self.ch_auto.get_active())
-        return self.cfg
+        tipo = next((k for k, v in TIPOS.items() if v == self.c_tipo.get()), 'bt04')
+        try:
+            numero = int(self.v_numero.get())
+        except ValueError:
+            numero = self.cfg['numero']
+        self.cfg.update(puerto=self._puerto(), txd=self.c_txd.get(), rxd=self.c_rxd.get(),
+                        velocidad=int(self.c_vel.get()), tipo=tipo, numerar=self.v_numerar.get(),
+                        prefijo=self.v_prefijo.get(), numero=numero, auto=self.v_auto.get())
+        return dict(self.cfg)
 
     def _guardar(self):
         try:
             os.makedirs(os.path.dirname(CONFIG), exist_ok=True)
-            json.dump(self._leer_cfg(), open(CONFIG, 'w'), indent=2)
+            with open(CONFIG, 'w', encoding='utf-8') as f:
+                json.dump(self._leer_cfg(), f, indent=2, ensure_ascii=False)
         except OSError:
             pass
 
     def _sugerir(self):
-        numerar = self.ch_numerar.get_active()
-        self.e_prefijo.set_sensitive(numerar)
-        self.s_numero.set_sensitive(numerar)
+        numerar = self.v_numerar.get()
+        for w in (self.e_prefijo, self.s_numero):
+            w.state(['!disabled'] if numerar else ['disabled'])
         if numerar:
-            self.e_nombre.set_text(f'{self.e_prefijo.get_text()}{int(self.s_numero.get_value())}')
+            try:
+                self.v_nombre.set(f'{self.v_prefijo.get()}{int(self.v_numero.get())}')
+            except ValueError:
+                return
         self._guardar()
 
     def _estado(self, clase, texto):
-        ctx = self.l_estado.get_style_context()
-        for c in ('nada', 'ok', 'trabajando', 'error'):
-            ctx.remove_class(f'estado-{c}')
-        ctx.add_class(f'estado-{clase}')
-        self.l_estado.set_text(texto)
+        self.l_estado.configure(text=texto, bg=COLORES[clase])
 
     def _anotar(self, txt):
-        buf = self.log.get_buffer()
-        buf.insert(buf.get_end_iter(), time.strftime('%H:%M:%S ') + txt + '\n')
-        self.log.scroll_to_iter(buf.get_end_iter(), 0, False, 0, 0)
+        self.log.configure(state='normal')
+        self.log.insert('end', time.strftime('%H:%M:%S ') + txt + '\n')
+        self.log.see('end')
+        self.log.configure(state='disabled')
+
+    def _mostrar_detalles(self):
+        if self.f_log.winfo_ismapped():
+            self.f_log.grid_remove()
+            self.b_detalles.configure(text='▸ Detalles')
+        else:
+            self.f_log.grid()
+            self.b_detalles.configure(text='▾ Detalles')
 
     def _actualizar_botones(self):
-        self.b_conectar.set_label('Desconectar' if self.conectado else 'Conectar')
-        self.b_conectar.set_sensitive(not self.trabajando)
-        self.b_cargar.set_sensitive(not self.trabajando)
-        self.b_detectar.set_label('Cancelar búsqueda' if self.detectando else 'Detectar pines')
-        self.b_detectar.set_sensitive(self.detectando or (self.conectado and not self.trabajando))
+        def activo(w, si):
+            w.state(['!disabled'] if si else ['disabled'])
+        self.b_conectar.configure(text='Desconectar' if self.conectado else 'Conectar')
+        activo(self.b_conectar, not self.trabajando)
+        activo(self.b_cargar, not self.trabajando)
+        self.b_detectar.configure(text='Cancelar búsqueda' if self.detectando else 'Detectar pines')
+        activo(self.b_detectar, self.detectando or (self.conectado and not self.trabajando))
         for w in (self.c_puerto, self.c_txd, self.c_rxd, self.c_vel, self.c_tipo):
-            w.set_sensitive(not self.trabajando)
-        listo = self.conectado and self.t.presente and not self.trabajando
-        self.b_renombrar.set_sensitive(listo and bool(self.e_nombre.get_text().strip()))
+            activo(w, not self.trabajando)
+        listo = (self.conectado and self.t.presente and not self.trabajando
+                 and bool(self.v_nombre.get().strip()))
+        self.b_renombrar.configure(state='normal' if listo else 'disabled', bg=AZUL if listo else GRIS)
 
     # --- acciones ---
     def _conectar(self, *_):
@@ -464,8 +569,6 @@ class Ventana(Gtk.Window):
         self.t.pedir(self.t.conectar, self._leer_cfg())
 
     def _cambio_conexion(self, *_):
-        if self.callar_combos:
-            return
         self._guardar()
         if self.conectado:
             self.t.pedir(self.t.reconfigurar, self._leer_cfg())
@@ -480,15 +583,16 @@ class Ventana(Gtk.Window):
         self.t.pedir(self.t.detectar_pines, self._leer_cfg())
 
     def _cargar(self, *_):
+        cfg = self._leer_cfg()
         self._guardar()
         self.trabajando = True
         self.conectado = False
-        self._estado('trabajando', 'Subiendo el puente al Nano...\n(tarda unos 20 s)')
+        self._estado('trabajando', 'Subiendo el puente al Nano...')
         self._actualizar_botones()
-        self.t.pedir(self.t.cargar_puente, self._leer_cfg()['puerto'])
+        self.t.pedir(self.t.cargar_puente, cfg['puerto'])
 
     def _renombrar(self, *_):
-        nombre = self.e_nombre.get_text().strip()
+        nombre = self.v_nombre.get().strip()
         error = validar(nombre)
         if error:
             self._estado('error', error)
@@ -500,7 +604,23 @@ class Ventana(Gtk.Window):
         self._actualizar_botones()
         self.t.pedir(self.t.renombrar, nombre)
 
+    def _cerrar(self):
+        self._guardar()
+        self.root.destroy()
+
     # --- avisos del hilo serie ---
+    def _atender(self):
+        try:
+            while True:
+                aviso = self.eventos.get_nowait()
+                try:
+                    self.evento(*aviso)
+                except Exception as e:  # que un error no deje la ventana sin atender avisos
+                    self._anotar(f'Error interno: {e}')
+        except queue.Empty:
+            pass
+        self.root.after(50, self._atender)
+
     def evento(self, tipo, *a):
         if tipo == 'log':
             self._anotar(a[0])
@@ -509,12 +629,18 @@ class Ventana(Gtk.Window):
             self._anotar(f"Conectado a {self.cfg['puerto']}.")
             self._estado('nada', 'Esperando módulo...\nConecta el Bluetooth al Nano')
         elif tipo == 'sin_puente':
-            self.conectado, self.trabajando = False, False
-            self._estado('error', 'El Nano no tiene el puente.\nPulsa «Cargar puente al Nano».')
+            self.conectado = self.trabajando = False
+            self._estado('error', 'El Nano no tiene el programa puente.\nPulsa «Cargar puente al Nano».')
+            self._actualizar_botones()
+            if messagebox.askyesno('Cargar puente', 'Este Nano todavía no tiene el programa puente.\n\n'
+                                   '¿Lo cargo ahora? Tarda unos segundos.', parent=self.root):
+                self._cargar()
         elif tipo == 'desconectado':
             self.conectado = self.trabajando = self.detectando = False
             self._anotar(a[0])
-            self._estado('nada' if a[0] == 'Desconectado.' else 'error', 'Sin conectar\n' + a[0][:120])
+            self._estado('nada' if a[0] == 'Desconectado.' else 'error', 'Sin conectar\n' + a[0][:200])
+        elif tipo == 'carga_avance':
+            self._estado('trabajando', f'Subiendo el puente al Nano... {round(a[0] * 100)} %')
         elif tipo == 'carga_fin':
             ok, msg = a
             self.trabajando = False
@@ -522,8 +648,10 @@ class Ventana(Gtk.Window):
             if ok:
                 self._conectar()
             else:
-                self._estado('error', 'No se pudo subir el puente.\n' + msg.splitlines()[-1][:120]
-                             if msg else 'No se pudo subir el puente.')
+                lineas = msg.strip().splitlines()
+                # Mensajes propios (cortos) completos; de la salida larga de arduino-cli, la ultima linea
+                texto = '\n'.join(lineas) if len(lineas) <= 3 else lineas[-1]
+                self._estado('error', 'No se pudo subir el puente.\n' + texto[:240])
         elif tipo == 'detectar_progreso':
             i, total, txd, rxd, v = a
             self._estado('trabajando', f'Buscando el Bluetooth... {i}/{total}\n'
@@ -533,11 +661,9 @@ class Ventana(Gtk.Window):
             self.detectando = self.trabajando = False
             self._anotar(msg)
             if hallado:
-                self.callar_combos = True
-                self.c_txd.set_active_id(hallado[0])
-                self.c_rxd.set_active_id(hallado[1])
-                self.c_vel.set_active_id(str(hallado[2]))
-                self.callar_combos = False
+                self.c_txd.set(hallado[0])
+                self.c_rxd.set(hallado[1])
+                self.c_vel.set(str(hallado[2]))
                 self._guardar()
                 self._estado('ok', msg)
             else:
@@ -547,7 +673,7 @@ class Ventana(Gtk.Window):
             visto = f'«{a[0]}»' if a[0] is not None else '(este tipo no deja leer el nombre)'
             self._anotar(f'Módulo conectado: {visto}')
             self._estado('ok', f'Módulo conectado\nNombre actual: {visto}')
-            if self.ch_auto.get_active() and a[0] not in self.asignados:
+            if self.v_auto.get() and a[0] not in self.asignados:
                 self._actualizar_botones()
                 self._renombrar()
         elif tipo == 'se_fue':
@@ -562,18 +688,44 @@ class Ventana(Gtk.Window):
                 self.asignados.add(nombre)
                 antes = self.nombre_actual
                 self.nombre_actual = nombre if leido is None else leido
-                fila = Gtk.Label(label=f'✔  {nombre}' + (f'   (antes: {antes})' if antes else ''),
-                                 xalign=0, margin=6)
-                self.lista.prepend(fila)
-                fila.show()
+                self.lista.insert(0, f'✔  {nombre}' + (f'    (antes: {antes})' if antes else ''))
                 self._estado('ok', f'¡Listo! Ahora se llama «{nombre}»\nQuítalo y conecta el siguiente')
-                if self.ch_numerar.get_active():
-                    self.s_numero.set_value(self.s_numero.get_value() + 1)
+                if self.v_numerar.get():
+                    try:
+                        self.v_numero.set(str(int(self.v_numero.get()) + 1))
+                    except ValueError:
+                        pass
             else:
                 self._estado('error', f'No se pudo cambiar el nombre.\nEl módulo responde: {leido or resp!r}')
         self._actualizar_botones()
 
 
+def main():
+    if sys.stderr is None:  # pythonw (Windows) no tiene consola: los errores van a un archivo
+        try:
+            os.makedirs(os.path.dirname(CONFIG), exist_ok=True)
+            sys.stderr = open(os.path.join(os.path.dirname(CONFIG), 'errores.log'), 'a', encoding='utf-8')
+        except OSError:
+            pass
+    if WINDOWS:
+        try:  # letras nitidas en pantallas con escala y el icono propio en la barra de tareas
+            import ctypes
+            ctypes.windll.shcore.SetProcessDpiAwareness(1)
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID('cracellch.RenombrarBluetooth')
+        except Exception:
+            pass
+    root = tk.Tk(className='renombrar-bluetooth')
+    try:
+        if WINDOWS and os.path.exists(ICONO_ICO):
+            root.iconbitmap(default=ICONO_ICO)
+        elif os.path.exists(ICONO_PNG):
+            root.iconphoto(True, tk.PhotoImage(file=ICONO_PNG))
+    except tk.TclError:
+        pass
+    Ventana(root)
+    root.minsize(480, 0)
+    root.mainloop()
+
+
 if __name__ == '__main__':
-    Ventana().show_all()
-    Gtk.main()
+    main()

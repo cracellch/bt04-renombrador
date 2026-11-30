@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Renombrar Bluetooth
+Comment=Cambia el nombre de módulos BT04-A / HC-06 con un Arduino Nano
+Exec=renombrar-bluetooth
+Icon=renombrar-bluetooth
+Terminal=false
+Categories=Utility;Electronics;Development;
+Keywords=bluetooth;arduino;nano;bt04;hc-06;hc06;robot;
+StartupWMClass=Renombrar-bluetooth

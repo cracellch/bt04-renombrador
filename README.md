@@ -2,9 +2,41 @@
 
 Cambia el nombre de módulos Bluetooth **BT04-A** (y HC-06) usando un **Arduino Nano** como puente. Pensado para preparar muchos robots a la vez: conectas un módulo, se renombra solo ("Bot 1", "Bot 2", …), lo quitas y conectas el siguiente.
 
+Funciona en **Windows** y **Linux**.
+
 <p align="center"><img src="img/ventana.png" alt="Ventana de Renombrar Bluetooth" width="420"></p>
 
 Con él preparé más de 20 módulos para robots educativos: cada alumno encuentra *su* robot en la lista de Bluetooth, en vez de diez módulos llamados igual.
+
+---
+
+## Descargar e instalar
+
+Descarga el instalador de tu sistema en **[Releases](https://github.com/cracellch/bt04-renombrador/releases/latest)**. No necesitas instalar Python ni el IDE de Arduino: el programa ya trae todo, incluso el programa puente para el Nano.
+
+### Windows 10 / 11
+
+1. Descarga `RenombrarBluetooth-<versión>-Windows-Setup.exe` y ábrelo.
+2. Si Windows muestra «Windows protegió tu PC», pulsa **Más información → Ejecutar de todas formas** (pasa con programas que no están firmados).
+3. Sigue el asistente. Se instala solo para tu usuario, sin pedir permisos de administrador, y queda en el menú Inicio como **Renombrar Bluetooth**.
+
+Casi todos los Nano clones usan el chip **CH340**. Windows suele instalar su driver solo; si al conectar el Nano no aparece ningún puerto COM, instala `CH341SER.EXE` desde la página del fabricante, [WCH](https://www.wch-ic.com/downloads/CH341SER_EXE.html).
+
+Para desinstalarlo: *Configuración → Aplicaciones → Renombrar Bluetooth → Desinstalar*.
+
+### Linux (Ubuntu, Pop!_OS, Debian, Mint…)
+
+Descarga `renombrar-bluetooth_<versión>_all.deb` e instálalo con doble clic o con:
+
+```bash
+sudo apt install ./renombrar-bluetooth_*_all.deb
+```
+
+Aparece **Renombrar Bluetooth** en el menú de aplicaciones. El paquete agrega una regla de udev para que puedas abrir el puerto del Nano sin estar en el grupo `dialout`. Desconecta y vuelve a conectar el Nano después de instalar.
+
+> En Ubuntu 22.04 y derivados, el paquete `brltty` (lector braille) a veces "se roba" los Nano con CH340 y el puerto `/dev/ttyUSB0` desaparece al conectarlo. Si no usas lector braille: `sudo apt remove brltty`.
+
+**Otras distribuciones:** instala `tkinter` y `pyserial` con tu gestor de paquetes, clona el repositorio y ejecuta `./instalar.sh`.
 
 ---
 
@@ -27,10 +59,9 @@ Estos detalles del firmware **BT04-A V2.0.2** me costó encontrarlos. Si tu mód
 
 ## Qué necesitas
 
-- Arduino Nano (CH340, con bootloader nuevo o viejo, da igual).
+- Arduino Nano (CH340 o FTDI, con bootloader nuevo o viejo, da igual).
 - El módulo BT04-A o HC-06 que quieres renombrar.
-- Linux con Python 3, `python3-serial` y, para la ventana, `python3-gi` (GTK 3).
-- [`arduino-cli`](https://arduino.github.io/arduino-cli/) para subir el puente (solo la primera vez).
+- Una computadora con Windows 10/11 o Linux.
 
 ### Conexiones
 
@@ -47,33 +78,24 @@ Estos detalles del firmware **BT04-A V2.0.2** me costó encontrarlos. Si tu mód
 
 ## Uso
 
-### Con ventana (recomendado)
-
-```bash
-sudo apt install python3-gi python3-serial
-./instalar.sh
-```
-
-Aparece **Renombrar Bluetooth** en el menú de aplicaciones. También puedes abrirla directo con `python3 renombrar_bluetooth.py`.
-
-1. Elige el puerto y pulsa **Cargar puente al Nano** (solo la primera vez; prueba los dos bootloaders del Nano).
+1. Conecta el Nano por USB, elige su puerto y pulsa **Cargar puente al Nano** (solo la primera vez por Nano). Si conectas un Nano sin el puente, la app te ofrece cargarlo.
 2. Pulsa **Conectar** y conecta el módulo. El recuadro se pone verde y muestra su nombre actual.
 3. Escribe el nombre o usa **Numerar** (prefijo + número) y pulsa **Renombrar**. El programa lee el nombre de vuelta para confirmar el cambio.
 4. Con **Renombrar automáticamente**, cada módulo nuevo que conectes se renombra solo con el siguiente número.
 
-La configuración se guarda en `~/.config/renombrar-bluetooth/config.json`.
+La configuración se guarda en `~/.config/renombrar-bluetooth/config.json` (Linux) o en `%APPDATA%\Renombrar Bluetooth\config.json` (Windows).
 
 ### Desde la terminal (en serie)
 
-Con el puente ya cargado:
+Con el puente ya cargado. Si instalaste el `.deb`, el comando es `renombrar-bluetooth-serie`. Desde el código, `python3 renombrar_serie.py`:
 
 ```bash
-python3 renombrar_serie.py                                   # Bot 1 … Bot 9
-python3 renombrar_serie.py --prefijo RSUMO --ceros 4 --hasta 12   # RSUMO0001 … RSUMO0012
-python3 renombrar_serie.py --txd D9 --rxd D10 --puerto /dev/ttyACM0
+renombrar-bluetooth-serie                                        # Bot 1 … Bot 9
+renombrar-bluetooth-serie --prefijo RSUMO --ceros 4 --hasta 12   # RSUMO0001 … RSUMO0012
+renombrar-bluetooth-serie --txd D9 --rxd D10 --puerto /dev/ttyACM0   # en Windows: --puerto COM5
 ```
 
-Se queda esperando módulos. Salta los que ya tienen un nombre de la serie y guarda el número siguiente en `siguiente.txt`, así que puedes cortar con Ctrl+C y seguir después.
+Si no le das `--puerto`, usa el primer puerto USB que encuentre. Se queda esperando módulos. Salta los que ya tienen un nombre de la serie y guarda el número siguiente en `siguiente.txt`, así que puedes cortar con Ctrl+C y seguir después.
 
 ---
 
@@ -93,7 +115,27 @@ El sketch [`bt_bridge_any`](bt_bridge_any/bt_bridge_any.ino) reenvía todo entre
 | `0x02 rx tx` | Cambia los pines (D2–D13, A0–A5 = 14–19) sin volver a cargar el sketch. |
 | `0x03` | Responde `PINES:` + el nivel de D2…A5, para encontrar dónde está el TXD. |
 
-La app usa un solo hilo para el puerto serie y le avisa a la interfaz GTK por una cola. Así la ventana nunca se congela mientras espera al módulo.
+El sketch va ya compilado en [`bt_bridge_any.hex`](bt_bridge_any/bt_bridge_any.hex). [`cargador_nano.py`](cargador_nano.py) lo sube al Nano hablando directamente con su bootloader (protocolo STK500, el mismo de `avrdude`): prueba el bootloader nuevo a 115200 y el viejo a 57600, escribe y verifica página por página. Por eso no hace falta `arduino-cli` (si lo tienes instalado, la app lo usa como plan B).
+
+La interfaz es Tkinter, así que es la misma en Windows y Linux. Un solo hilo usa el puerto serie y le avisa a la ventana por una cola, así la ventana nunca se congela mientras espera al módulo.
+
+---
+
+## Armar los instaladores
+
+Todo se arma desde Linux:
+
+```bash
+./empaquetar/construir_deb.sh        # dist/renombrar-bluetooth_<versión>_all.deb
+sudo apt install nsis
+./empaquetar/construir_windows.sh    # dist/RenombrarBluetooth-<versión>-Windows-Setup.exe
+```
+
+El instalador de Windows lleva su propio Python 3.12 (de [python-build-standalone](https://github.com/astral-sh/python-build-standalone)) con Tkinter y pyserial; las descargas se verifican con su SHA-256. La versión sale de `VERSION` en `renombrar_bluetooth.py`.
+
+Si cambias el sketch, recompila el `.hex` con `./empaquetar/compilar_puente.sh` (usa `arduino-cli` o, si no está, `avr-gcc` con el paquete `arduino-core-avr`).
+
+Al subir una etiqueta `v*` a GitHub, la acción [Instaladores](.github/workflows/instaladores.yml) arma los dos instaladores, los prueba (instala, abre y desinstala en un Windows real; instala y abre en Ubuntu) y los publica en Releases.
 
 ---
 

@@ -1,0 +1,88 @@
+# Arma y prueba los instaladores. Al subir una etiqueta v* (por ejemplo v2.0.0) los publica en Releases.
+name: Instaladores
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Armar el .deb
+        run: ./empaquetar/construir_deb.sh
+      - name: Instalarlo y abrir la app
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq xvfb ./dist/renombrar-bluetooth_*_all.deb
+          # Si sigue abierta a los 8 s (timeout = 124) es que arranco bien
+          timeout 8 xvfb-run -a renombrar-bluetooth || [ $? -eq 124 ]
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux
+          path: dist/*.deb
+
+  windows:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Armar el instalador de Windows
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq nsis
+          ./empaquetar/construir_windows.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: dist/*-Setup.exe
+
+  prueba-windows:
+    needs: windows
+    runs-on: windows-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows
+      - name: Instalar, abrir y desinstalar
+        shell: pwsh
+        run: |
+          $setup = Get-ChildItem *-Setup.exe | Select-Object -First 1
+          Start-Process $setup.FullName -ArgumentList '/S' -Wait
+          $dir = "$env:LOCALAPPDATA\Programs\Renombrar Bluetooth"
+          if (-not (Test-Path "$dir\Renombrar Bluetooth.exe")) { throw 'No se instalo' }
+
+          & "$dir\python\python.exe" -E -s -c "import sys; sys.path.insert(0, r'$dir\app'); import tkinter, serial.tools.list_ports, cargador_nano, renombrar_bluetooth as rb; r = tkinter.Tk(); rb.Ventana(r); r.update(); print('Ventana OK', sys.version, tkinter.TkVersion, rb.puertos()); r.destroy(); print(cargador_nano.leer_hex(rb.HEX)[:4].hex())"
+          if ($LASTEXITCODE -ne 0) { throw 'La app no abre' }
+
+          Start-Process "$dir\Renombrar Bluetooth.exe"
+          Start-Sleep 8
+          $p = Get-Process pythonw -ErrorAction SilentlyContinue
+          if (-not $p) {
+            Get-Content "$env:APPDATA\Renombrar Bluetooth\errores.log" -ErrorAction SilentlyContinue
+            throw 'El lanzador no abrio la ventana'
+          }
+          Write-Host "Lanzador OK: $($p.MainWindowTitle)"
+          $p | Stop-Process -Force
+
+          Start-Process "$dir\Desinstalar.exe" -ArgumentList '/S' -Wait
+          Start-Sleep 6
+          if (Test-Path "$dir\python") { throw 'No se desinstalo' }
+          Write-Host 'Instalar, abrir y desinstalar: OK'
+
+  publicar:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [linux, prueba-windows]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*

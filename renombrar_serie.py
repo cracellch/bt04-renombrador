@@ -9,12 +9,14 @@ en siguiente.txt, asi que puedes cortar con Ctrl+C y seguir despues.
 Ejemplos:
   python3 renombrar_serie.py                          # Bot 1 .. Bot 9, TXD en D7, RXD en D8
   python3 renombrar_serie.py --prefijo RSUMO --ceros 4 --hasta 12   # RSUMO0001 .. RSUMO0012
-  python3 renombrar_serie.py --txd D9 --rxd D10 --puerto /dev/ttyACM0"""
+  python3 renombrar_serie.py --txd D9 --rxd D10 --puerto /dev/ttyACM0   (en Windows: --puerto COM5)"""
 import argparse, os, sys, time
 import serial
+from serial.tools import list_ports
 
 AQUI = os.path.dirname(os.path.abspath(__file__))
-CONTADOR = os.path.join(AQUI, 'siguiente.txt')
+# El contador va junto al script; si esa carpeta no se puede escribir (instalado), en la carpeta actual
+CONTADOR = os.path.join(AQUI if os.access(AQUI, os.W_OK) else os.getcwd(), 'siguiente.txt')
 
 
 def pin_num(nombre):
@@ -23,7 +25,7 @@ def pin_num(nombre):
 
 
 ap = argparse.ArgumentParser(description='Renombra en serie modulos Bluetooth BT04-A.')
-ap.add_argument('--puerto', default='/dev/ttyUSB0')
+ap.add_argument('--puerto', help='puerto del Nano; si no se da, usa el primer puerto USB que encuentre')
 ap.add_argument('--prefijo', default='Bot ', help='texto antes del numero (por omision "Bot ")')
 ap.add_argument('--ceros', type=int, default=0, help='rellenar el numero con ceros, p. ej. 4 -> 0001')
 ap.add_argument('--inicio', type=int, help='numero inicial (si no, sigue el de siguiente.txt o 1)')
@@ -31,6 +33,12 @@ ap.add_argument('--hasta', type=int, default=9, help='ultimo numero a poner')
 ap.add_argument('--txd', default='D7', help='pin del Nano donde va el TXD del modulo')
 ap.add_argument('--rxd', default='D8', help='pin del Nano donde va el RXD del modulo')
 args = ap.parse_args()
+if not args.puerto:
+    usb = sorted(p.device for p in list_ports.comports() if p.vid is not None)
+    if not usb:
+        sys.exit('No encuentro ningun Nano por USB. Conectalo o usa --puerto.')
+    args.puerto = usb[0]
+    print(f'Usando el puerto {args.puerto}', flush=True)
 
 if args.inicio is not None:
     open(CONTADOR, 'w').write(f'{args.inicio}\n')

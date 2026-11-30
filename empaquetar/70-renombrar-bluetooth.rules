@@ -1,0 +1,6 @@
+# Renombrar Bluetooth: deja usar el puerto serie del Arduino Nano a quien tenga la sesion
+# abierta, sin tener que agregar el usuario al grupo dialout.
+SUBSYSTEM=="tty", ATTRS{idVendor}=="1a86", TAG+="uaccess"
+SUBSYSTEM=="tty", ATTRS{idVendor}=="0403", ATTRS{idProduct}=="6001", TAG+="uaccess"
+SUBSYSTEM=="tty", ATTRS{idVendor}=="10c4", ATTRS{idProduct}=="ea60", TAG+="uaccess"
+SUBSYSTEM=="tty", ATTRS{idVendor}=="2341", TAG+="uaccess"

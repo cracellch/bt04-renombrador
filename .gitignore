@@ -1,3 +1,6 @@
 siguiente.txt
 __pycache__/
 arduino-cli
+arduino-cli.exe
+build/
+dist/
