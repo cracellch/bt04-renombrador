@@ -4,6 +4,8 @@ Cambia el nombre de módulos Bluetooth **BT04-A** (y HC-06) usando un **Arduino 
 
 Funciona en **Windows** y **Linux**.
 
+📖 **[Guía paso a paso: cómo se usa](COMO-USAR.md)** · ⬇️ **[Descargar](https://github.com/cracellch/bt04-renombrador/releases/latest)**
+
 <p align="center"><img src="img/ventana.png" alt="Ventana de Renombrar Bluetooth" width="420"></p>
 
 Con él preparé más de 20 módulos para robots educativos: cada alumno encuentra *su* robot en la lista de Bluetooth, en vez de diez módulos llamados igual.

@@ -83,6 +83,11 @@ jobs:
         with:
           path: dist
           merge-multiple: true
+      - uses: actions/checkout@v4
+        with:
+          path: repo
       - uses: softprops/action-gh-release@v2
         with:
           files: dist/*
+          # Texto del release: actualiza empaquetar/notas-version.md antes de cada version
+          body_path: repo/empaquetar/notas-version.md
